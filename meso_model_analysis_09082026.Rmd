@@ -1,0 +1,941 @@
+---
+title: "09082026 Mesocosm Data Analysis"
+output: pdf_document
+name: Wendy Bollum
+date: "2026-09-08"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#----------load libraries----------
+```{r load libraries}
+library(readxl)
+library(knitr)
+library(tidyverse)
+library(ggtext)
+library(showtext)
+library(moments)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(writexl)
+```
+
+#--------load files----------
+```{r load files}
+meso_final <- read_csv("meso_final.csv")
+gwc_vwc <- read_excel("gwc_vwc_08112026.xlsx")
+```
+
+#---------dataset for statistical analysis, including linear mixed effects model-----------
+```{r}
+# meso_stats builds the meso / meso_organism / sample grouping key columns used by concatenating existing columns
+meso_stats <- meso_final %>%
+  mutate(
+    meso = paste(soil_type, trial_number, sep = "_"),          # e.g. Ark_1, Eel_2
+    meso_organism = paste(meso, organism, sep = "_"),          # e.g. Ark_1_LM
+    sample = paste(meso, sample_type, sample_position, sep = "_")) # e.g. Ark_1_sub_3
+
+#flood_lookup isolates the flood (baseline) reading for each meso_organism combination
+flood_lookup <- meso_stats %>%
+  filter(sample_type == "flood") %>%
+  select(meso_organism, conc)   # one flood (N0) concentration per meso_organism
+
+
+#meso_y joins the flood lookup with the main dataset and calculates the log10 fold-change
+meso_stats <- meso_stats %>%
+  filter(sample_type != "flood") %>%   # flood rows are baseline, not model data
+  left_join(flood_lookup, by = "meso_organism", suffix = c("", "_flood")) %>%
+  mutate(
+    dist_c = distance_cm - mean(distance_cm, na.rm = TRUE),  # mean-centered distance
+    y = log10(conc / conc_flood))                            # log10 fold-change from baseline
+
+#meso stats vs. meso final
+##1. New concatenated factors are created: meso, meso_organism, and sample
+##2. Flood concentration values are removed
+##3. Factor y is created which is log10(conc / conc_flood)
+##4. Factor dist_c is created which is mean-centered distance_cm (i.e., distance_cm - mean(distance_cm))
+```
+
+#---------descriptive statistics----------
+#tables of number of observations
+```{r factor_tables}
+# soil_type
+meso_final %>%
+  count(soil_type) %>%
+  rename(
+    "Soil Type" = soil_type,
+    "N" = n) %>%
+  knitr::kable(caption = "Sample counts by soil type")
+
+# sample_position
+meso_final %>%
+  count(sample_position) %>%
+  rename(
+    "Sample Position" = sample_position,
+    "N" = n) %>%
+  knitr::kable(caption = "Sample counts by sample position")
+
+# soil_type x organism
+meso_final %>%
+  count(soil_type, organism) %>%
+  pivot_wider(
+    names_from = organism,
+    values_from = n) %>%
+  rename("Soil Type" = soil_type) %>%
+  knitr::kable(caption = "Sample counts by soil type and organism")
+
+# soil_type x trial_number x sample_position
+meso_final %>%
+  count(soil_type, trial_number, sample_position) %>%
+  rename(
+    "Soil Type" = soil_type,
+    "Trial Number" = trial_number,
+    "Sample Position" = sample_position,
+    "N" = n) %>%
+  knitr::kable(caption = "Sample counts by soil type, trial number, and sample position")
+```
+#tables of number of observations under the lower limit of detection 100 cfu/g of soil
+```{r}
+#total count of samples under LOD
+meso_stats %>%
+  filter(conc == 25) %>%
+  nrow()
+
+#counts of samples under LOD by organism and soil type
+meso_final %>%
+  filter(conc == 25) %>%
+  count(organism, soil_type) %>% 
+  pivot_wider(
+    names_from = soil_type,
+    values_from = n,
+    values_fill = 0) %>%
+  rename("Organism" = organism) %>%
+  knitr::kable(caption = "Number of samples at LOD (conc = 25) by organism and soil type")
+
+#counts of samples under LOD by soil type, organism, and sample position
+meso_final %>%
+  filter(conc == 25) %>%
+  count(organism, soil_type, sample_position) %>%
+  pivot_wider(
+    names_from = sample_position,
+    values_from = n,
+    values_fill = 0) %>%
+  rename(
+    "Organism" = organism,
+    "Soil Type" = soil_type) %>%
+  group_by(`Soil Type`) %>%
+  group_walk(~ print(knitr::kable(
+    .x,
+    caption = paste("Number of samples at LOD (conc = 25) —", .y$`Soil Type`))))
+
+#counts of samples under LOD by soil type, organism, and sample position, by soil layer
+for (soil in c("Ark", "Eel", "Hud")) {
+  meso_final %>%
+    filter(conc == 25, soil_type == soil) %>%
+    count(organism, sample_type, sample_position) %>%
+    pivot_wider(
+      names_from = sample_position,
+      values_from = n,
+      values_fill = 0) %>%
+    rename(
+      "Organism" = organism,
+      "Sample Type" = sample_type) %>%
+    arrange(`Sample Type`) %>%
+    knitr::kable(
+      caption = paste("Number of samples at LOD (conc = 25) by organism, layer, and position —", soil)) %>%
+    print()
+}
+  rm(soil) #remove soil "value" from the global environment
+```
+#initial histogram to view distribution
+```{r initial plot}
+hist(meso_stats$conc)
+hist(log10(meso_stats$conc)) #data is approximately normally distributed, ignoring values that are below LOD
+skewness(log10(meso_final$conc), na.rm = TRUE) #slight left skew but not dramatic (value=-0.47 and |-0.47|<0.5)
+```
+#mean and SD
+```{r geo_mean}
+geo_mean <- function(x, na.rm = TRUE) {
+  exp(mean(log(x), na.rm = na.rm))
+  }
+```
+```{r geo_sd}
+geo_sd <- function(x, na.rm = TRUE) {
+  exp(sd(log(x), na.rm = na.rm))
+}
+```
+
+```{r dispersion_summary}
+#mean, median, and sd of different subsets of the data
+dispersion_summary <- function(data, ...) {
+  data %>%
+    group_by(...) %>%
+    summarise(
+      n         = n(),
+      #conc: raw concentration, geometric scale
+      conc_gmean = geo_mean(conc),
+      conc_gsd   = geo_sd(conc),
+      conc_median = median(conc, na.rm = TRUE),
+      conc_IQR    = IQR(conc, na.rm = TRUE),
+      #y: log(conc/initial_conc), arithmetic scale
+      y_mean    = mean(y, na.rm = TRUE),
+      y_sd      = sd(y, na.rm = TRUE),
+      y_median  = median(y, na.rm = TRUE),
+      y_IQR     = IQR(y, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+#summary table grouped by organism x soil_type x sample_type pooled by trial number and sample position
+summary_table_org_soil_type <- dispersion_summary(
+  meso_stats,
+  organism, soil_type, sample_type
+)
+summary_table_soil_type <- dispersion_summary(
+  meso_stats,
+  soil_type, sample_type #still need to fix this
+)
+
+#mean of difference in flood concentration - concentration 
+meso_stats %>%
+  filter(sample_position == 5) %>%
+  group_by(meso, meso_organism, sample) %>%
+  summarise(
+    geo_mean_diff = sign(mean(conc_flood - conc)) * 
+                    exp(mean(log(abs(conc_flood - conc) + 1), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  print(scipen = -100) %>%
+  summarise(
+    n           = n(),
+    mean        = mean(geo_mean_diff, na.rm = TRUE),
+    geo_mean    = exp(mean(log(geo_mean_diff[geo_mean_diff > 0]), na.rm = TRUE)),
+    sd          = sd(geo_mean_diff, na.rm = TRUE),
+    min         = min(geo_mean_diff, na.rm = TRUE),
+    q25         = quantile(geo_mean_diff, 0.25, na.rm = TRUE),
+    median      = median(geo_mean_diff, na.rm = TRUE),
+    q75         = quantile(geo_mean_diff, 0.75, na.rm = TRUE),
+    max         = max(geo_mean_diff, na.rm = TRUE),
+    n_na        = sum(is.na(geo_mean_diff)),
+    n_equal_25  = sum(geo_mean_diff == 25, na.rm = TRUE)
+  )
+
+#mean conc of organism by soil layer
+meso_stats %>%
+  group_by(organism, sample_type) %>%
+  summarise(
+    geo_mean_conc = exp(mean(log(conc[conc > 0]), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  mutate(log_geo_mean_conc = log10(geo_mean_conc)) %>%
+  print(n = Inf)
+```
+
+#summary stats of flood water concentrations and final sample position
+```{r}
+#summary stats for flood water concentrations
+meso_stats %>%
+  summarise(
+    n           = n(),
+    mean        = mean(conc_flood, na.rm = TRUE),
+    geo_mean    = (exp(mean(log(conc_flood[conc_flood > 0]), na.rm = TRUE))),
+    sd          = sd(conc_flood, na.rm = TRUE),
+    min         = min(conc_flood, na.rm = TRUE),
+    q25         = quantile(conc_flood, 0.25, na.rm = TRUE),
+    median      = median(conc_flood, na.rm = TRUE),
+    q75         = quantile(conc_flood, 0.75, na.rm = TRUE),
+    max         = max(conc_flood, na.rm = TRUE),
+    n_na        = sum(is.na(conc_flood))
+  )
+
+#summary stats for sample position 5
+meso_stats %>%
+  filter(sample_position == 5) %>%
+  summarise(
+    n           = n(),
+    mean        = mean(conc, na.rm = TRUE),
+    geo_mean    = exp(mean(log(conc[conc > 0]), na.rm = TRUE)),
+    sd          = sd(conc, na.rm = TRUE),
+    min         = min(conc, na.rm = TRUE),
+    q25         = quantile(conc, 0.25, na.rm = TRUE),
+    median      = median(conc, na.rm = TRUE),
+    q75         = quantile(conc, 0.75, na.rm = TRUE),
+    max         = max(conc, na.rm = TRUE),
+    n_na        = sum(is.na(conc)),
+    n_equal_25  = sum(conc == 25, na.rm = TRUE)
+  )
+```
+
+#summary stats of diff in concentration by organism, soil type, and organism and soil type
+```{r}
+#by organism
+meso_stats %>%
+  filter(sample_position == 5) %>%
+  group_by(sample_position, organism) %>%
+  summarise(
+    geo_mean_diff = sign(mean(conc_flood - conc)) * 
+                    exp(mean(log(abs(conc_flood - conc) + 1), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  print(scipen = -100)
+
+#by soil type
+meso_stats %>%
+  filter(sample_position == 5) %>%
+  group_by(soil_type) %>%
+  summarise(
+    geo_mean_diff = sign(mean(conc_flood - conc)) * 
+                    exp(mean(log(abs(conc_flood - conc) + 1), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  print(scipen = -100)
+
+#by soil type and organism
+meso_stats %>%
+  filter(sample_position == 5) %>%
+  group_by(soil_type, meso_organism) %>%
+  summarise(
+    geo_mean_diff = sign(mean(conc_flood - conc)) * 
+                    exp(mean(log(abs(conc_flood - conc) + 1), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  print(scipen = -100)
+```
+
+#----------plots--------------
+```{r meso_plot_pathogen}
+#dataset for plotting
+meso_plot <- meso_final %>% select (-date)##remove date column, not necessary for plotting
+##replicate rows with flood as the sample_type and rename one of the replicates as surf and the other as sub
+##these will act as the initial values for the concentration of each organism
+meso_plot <- meso_final %>%
+  filter(sample_type != "flood") %>%
+  bind_rows(
+    meso_final %>%
+      filter(sample_type == "flood") %>%
+      mutate(sample_type = "sub"),
+    meso_final %>%
+      filter(sample_type == "flood") %>%
+      mutate(sample_type = "surf")) %>%
+   mutate(
+    meso = paste(soil_type, trial_number, sep = "_"),          # e.g. Ark_1, Eel_2
+    meso_organism = paste(meso, organism, sep = "_")) %>%         # e.g. Ark_1_LM
+  filter(sample_type != "flood") %>%   # flood rows are baseline, not model data
+  left_join(flood_lookup, by = "meso_organism", suffix = c("", "_flood")) %>%
+  mutate(
+    y = log10(conc / conc_flood))                            # log10 fold-change from baseline
+#pathogen only dataset
+meso_plot_pathogen <- meso_plot %>% filter(organism %in% c("LM", "SJ", "H7"))
+```
+
+```{r colors}
+#plot formatting colors
+ organism_colors <- c(
+  "LM"  = "#0077B6",
+  "SJ"  = "#F26419",
+  "ST"  = "#F9A65A",
+  "H7"  = "#8E44AD",
+  "H25" = "#C77DFF")
+soil_colors <- c(
+  "Ark" = "#168A8A",
+  "Eel" = "#76B041",
+  "Hud" = "#D6A928")
+```
+```{r text}
+#plot formatting text
+font_add(
+  family = "Verdana",
+  regular = "/opt/X11/share/system_fonts/Supplemental/Verdana.ttf")
+showtext_auto()
+```
+
+```{r plot of concentration for all five organisms}
+ggplot(meso_plot %>%
+  mutate(sample_type = factor(sample_type, levels = c("surf", "sub"))),
+  aes( 
+    x = distance_cm,
+    y = conc,
+    color = organism,
+    group = interaction(soil_type, sample_type, organism))) +
+  facet_grid(
+    sample_type ~ soil_type,
+    labeller = labeller(
+      sample_type = c(
+        surf = "Surface",
+        sub = "Subsurface"),
+      soil_type = c(
+        Ark = "Arkport sandy loam",
+        Eel = "Eel silty loam",
+        Hud = "Hudson clay loam"))) +
+  geom_hline(
+    yintercept = 25,
+    linewidth = 0.4,
+    color = "black",
+    linetype = "solid") +
+  stat_summary(
+    fun = mean,
+    geom = "line") +
+  stat_summary(
+    fun = mean,
+    geom = "point") +
+  geom_text(
+    data = data.frame(
+      sample_type = factor(
+        rep(c("surf", "sub"), each = 3),
+        levels = c("surf", "sub")),
+      soil_type = rep(c("Ark", "Eel", "Hud"), times = 2),
+      conc = 40),  
+    aes(x = 1, y = conc, label = "LOD"),
+    inherit.aes = FALSE,
+    size = 3.5,
+    family = "Verdana",
+    hjust = 0) +
+  scale_x_continuous(
+    limits = c(-1.2, 46),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0)) +
+  scale_y_continuous(
+    trans = scales::pseudo_log_trans(base = 10),
+    breaks = c(0, 10^(1:7)),
+    labels = function(x) ifelse(x == 0, "0", scales::label_log()(x))) +
+  scale_color_manual(
+    values = organism_colors,
+    breaks = c("H7", "LM", "SJ", "H25", "ST"),
+    labels = c(
+      "H7" = "O157:H7",
+      "LM" = expression(italic("L. mono")),
+      "SJ" = "Javiana",
+      "H25" = "O88:H25",
+      "ST" = "Typhimurium")) +
+  labs(
+    x = "Distance (cm)",
+    y = "Concentration (CFU/g of soil)",
+    color = "Organism") +
+  theme(
+    text = element_text(family = "Verdana", size = 14),
+    panel.background = element_rect(fill = "white"),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.5),
+    panel.grid.major = element_line(
+      color = "grey85",
+      linewidth = 0.3),
+    panel.grid.minor = element_line(
+      color = "grey92",
+      linewidth = 0.2),
+    strip.background = element_rect(
+      fill = "white",
+      color = "black",
+      linewidth = 0.5))
+```
+
+```{r log scale plot of concentration for all five organisms}
+ggplot(meso_plot %>%
+  mutate(
+    sample_type = factor(sample_type, levels = c("surf", "sub")),
+    log_conc = log10(conc)),
+  aes( 
+    x = distance_cm,
+    y = log_conc,
+    color = organism,
+    group = interaction(soil_type, sample_type, organism))) +
+  facet_grid(
+    sample_type ~ soil_type,
+    labeller = labeller(
+      sample_type = c(
+        surf = "Surface",
+        sub = "Subsurface"),
+      soil_type = c(
+        Ark = "Arkport Sandy Loam",
+        Eel = "Eel Silty Loam",
+        Hud = "Hudson Clay Loam"))) +
+  geom_hline(
+    yintercept = 2,
+    linewidth = 0.4,
+    color = "black",
+    linetype = "solid") +
+  stat_summary(
+    fun = mean,
+    geom = "line") +
+  stat_summary(
+    fun = mean,
+    geom = "point") +
+  geom_text(
+    data = data.frame(
+      sample_type = factor(
+        rep(c("surf", "sub"), each = 3),
+        levels = c("surf", "sub")),
+      soil_type = rep(c("Ark", "Eel", "Hud"), times = 2),
+      log_conc = 2.1),
+    aes(x = 1, y = log_conc, label = "LOD"),
+    inherit.aes = FALSE,
+    size = 2.5,
+    family = "Verdana",
+    hjust = 0) +
+  scale_x_continuous(
+    limits = c(-1.5, 46),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0)) +
+  scale_y_continuous(
+    breaks = 0:7,
+    labels = 0:7) +
+  scale_color_manual(
+    values = organism_colors,
+    breaks = c("H7", "LM", "SJ", "H25", "ST"),
+    labels = c(
+      "H7" = "O157:H7",
+      "LM" = "*L. mono*",
+      "SJ" = "Javiana",
+      "H25" = "O88:H25",
+      "ST" = "Typhimurium")) +
+  labs(
+    x = "Distance (cm)",
+    y = "Concentration (log<sub>10</sub> cfu/g of soil)",
+    color = "Organism") +
+  theme(
+    text = element_text(family = "Verdana", size = 10),
+    legend.text = element_markdown(family = "Verdana", size = 10),
+    axis.title.y = element_markdown(family = "Verdana", size = 10),
+    panel.background = element_rect(fill = "white"),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.5),
+    panel.grid.major = element_line(
+      color = "grey85",
+      linewidth = 0.3),
+    panel.grid.minor = element_line(
+      color = "grey92",
+      linewidth = 0.2),
+    strip.background = element_rect(
+      fill = "white",
+      color = "black",
+      linewidth = 0.5))
+```
+
+```{r percent of initial for all five organisms}
+#plot for all five organisims of proportion initial concentration vs distance
+ggplot(meso_plot, aes(x = distance_cm,y = (conc/conc_flood)*100,
+  color = organism,
+  group = interaction(soil_type, sample_type, organism))) +
+  facet_grid(
+    soil_type ~ sample_type,
+    labeller = labeller(
+      sample_type = c(
+        sub = "Subsurface",
+        surf = "Surface"),
+      soil_type = c(
+        Ark = "Arkport Sandy Loam",
+        Eel = "Eel Silty Loam",
+        Hud = "Hudson Clay Loam"))) +
+  stat_summary(fun = mean, geom = "line") +
+  stat_summary(fun = mean, geom = "point") +
+  scale_x_continuous(
+    limits = c(-1, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0))+
+  scale_color_manual(
+    values = organism_colors,
+    breaks = c("H7", "LM", "SJ", "H25", "ST"),
+    labels = c(
+      "H7" = "O157:H7",
+      "LM" = expression(italic("L. mono")),
+      "SJ" = "Javiana",
+      "H25" = "O88:H25",
+      "ST" = "Typhimurium")) +
+  labs(x = "Distance (cm)", y = "Percent of Initial Concentration",
+    color = "Organism")+
+  theme(
+  text = element_text(family = "Verdana"),
+  panel.background = element_rect(fill = "white"),
+  panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+  panel.grid.major = element_line(color = "grey85", linewidth = 0.3),
+  panel.grid.minor = element_line(color = "grey92", linewidth = 0.2))
+```
+
+```{r pathogen concentration over distance}
+#pathogen plot of concentration vs distance
+ggplot(meso_plot_pathogen, aes(
+  x = distance_cm,
+  y = conc,
+  color = organism,
+  group = interaction(soil_type, sample_type, organism))) +
+  facet_grid(
+    sample_type ~ soil_type,
+    labeller = labeller(
+      sample_type = c(
+        sub = "Subsurface",
+        surf = "Surface"),
+      soil_type = c(
+        Ark = "Arkport Sandy Loam",
+        Eel = "Eel Silty Loam",
+        Hud = "Hudson Clay Loam"))) +
+  stat_summary(
+    fun = mean,
+    geom = "line") +
+  stat_summary(
+    fun = mean,
+    geom = "point") +
+  scale_x_continuous(
+    limits = c(-1, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0))+
+  scale_color_manual(
+    values = organism_colors,
+    breaks = c("H7", "LM", "SJ", "H25", "ST"),
+    labels = c(
+      "H7" = "O157:H7",
+      "LM" = expression(italic("L. mono")),
+      "SJ" = "Javiana",
+      "H25" = "O88:H25",
+      "ST" = "Typhimurium")) +
+  labs(
+    x = "Distance (cm)",
+    y = "Concentration (CFU/g of soil)",
+    color = "Organism")+
+  theme(
+  text = element_text(family = "Verdana"),
+  panel.background = element_rect(fill = "white"),
+  panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+  panel.grid.major = element_line(color = "grey85", linewidth = 0.3),
+  panel.grid.minor = element_line(color = "grey92", linewidth = 0.2))
+```
+
+```{r pathogen percent of initial}
+#pathogen plot of percent initial vs distance, panels for soil type and soil layer
+ggplot(meso_plot_pathogen %>% 
+       mutate(sample_type = factor(sample_type, levels = c("surf", "sub"))),
+       aes(x = distance_cm,y = (conc/conc_flood)*100,
+  color = organism,
+  group = interaction(soil_type, sample_type, organism))) +
+  facet_grid(
+    sample_type ~ soil_type,
+    labeller = labeller(
+      sample_type = c(
+        surf = "Surface",
+        sub = "Subsurface"),
+      soil_type = c(
+        Ark = "Arkport Sandy Loam",
+        Eel = "Eel Silty Loam",
+        Hud = "Hudson Clay Loam"))) +
+  stat_summary(fun = mean, geom = "line") +
+  stat_summary(fun = mean, geom = "point") +
+  scale_x_continuous(
+    limits = c(-1, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0))+
+  scale_color_manual(
+    values = organism_colors,
+    breaks = c("H7", "LM", "SJ", "H25", "ST"),
+    labels = c(
+      "H7" = "O157:H7",
+      "LM" = expression(italic("L. mono")),
+      "SJ" = "Javiana",
+      "H25" = "O88:H25",
+      "ST" = "Typhimurium")) +
+  labs(x = "Distance (cm)", y = "Percent of Initial Concentration",
+    color = "Organism")+
+  theme(
+  text = element_text(family = "Verdana", size = 16),
+  panel.background = element_rect(fill = "white"),
+  panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+  panel.grid.major = element_line(color = "grey85", linewidth = 0.3),
+  panel.grid.minor = element_line(color = "grey92", linewidth = 0.2))
+```
+
+```{r lines as soil types}
+#plot of concentration over distance by soil type, panels for soil layer and organism(pathogen)
+ggplot(
+  meso_plot_pathogen %>%
+    mutate(
+      sample_type = factor(
+        sample_type,
+        levels = c("surf", "sub"))),
+  aes(x = distance_cm, y = (conc/conc_flood)*100,
+    color = soil_type,
+    group = soil_type)) +
+  facet_grid(
+    sample_type ~ organism,
+    labeller = labeller(
+      sample_type = c(
+        surf = "Surface",
+        sub = "Subsurface"),
+      organism = as_labeller(c(
+        H7 = "'O157:H7'",
+        LM = "italic(L.~mono)",
+        SJ = "Javiana"),
+      label_parsed))) +
+  stat_summary(
+    fun = mean,
+    geom = "line",
+    linewidth = 0.8) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    size = 2) +
+  scale_x_continuous(
+    limits = c(-1, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0)) +
+  scale_color_manual(
+    values = soil_colors,
+    breaks = c("Ark", "Eel", "Hud"),
+    labels = c(
+      "Ark" = "Arkport Sandy Loam",
+      "Eel" = "Eel Silty Loam",
+      "Hud" = "Hudson Clay Loam")) +
+  labs(
+    x = "Distance (cm)",
+    y = "Percent of Initial Concentration",
+    color = "Soil Type") +
+  theme(
+    text = element_text(family = "Verdana", size = 16),
+    panel.background = element_rect(fill = "white"),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.5),
+    panel.grid.major = element_line(
+      color = "grey85",
+      linewidth = 0.3),
+    panel.grid.minor = element_line(
+      color = "grey92",
+      linewidth = 0.2),
+    strip.background = element_rect(
+      fill = "white",
+      color = "black",
+      linewidth = 0.5))
+```
+
+```{r surf vs sub % for path}
+#compare surface and subsurface % of intial conc for pathogens
+ggplot(
+  meso_plot_pathogen,
+  aes(
+    x = distance_cm,
+    y = (conc/conc_flood)*100,
+    color = organism,
+    linetype = sample_type,
+    group = interaction(sample_type))) +
+  facet_grid(
+    organism ~ soil_type,
+    labeller = labeller(
+      organism = as_labeller(c(
+      H7 = "'O157:H7'",
+      LM = "italic('L.mono')",
+      SJ = "'Javiana'"),
+      label_parsed),
+      soil_type = c(
+        Ark = "Arkport Sandy Loam",
+        Eel = "Eel Silty Loam",
+        Hud = "Hudson Clay Loam"))) +
+  stat_summary(
+    fun = mean,
+    geom = "line",
+    linewidth = 0.8) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    size = 2) +
+  scale_x_continuous(
+    limits = c(-1, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0)) +
+  scale_color_manual(
+    values = organism_colors,
+    guide = "none") +
+  scale_linetype_manual(
+    breaks = c("surf", "sub"),
+    values = c(
+      "surf" = "dashed",
+      "sub" = "solid"),
+    labels = c(
+      "surf" = "Surface",
+      "sub" = "Subsurface")) +
+  labs(
+    x = "Distance (cm)",
+    y = "Percent of Initial Concentration",
+    color = "Organism",
+    linetype = "Sample Type") +
+  guides(
+    linetype = guide_legend(
+      keywidth = 2.5,
+      keyheight = 0.8)) +
+  theme(
+    text = element_text(family = "Verdana"),
+    panel.background = element_rect(
+      fill = "white"),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.5),
+    panel.grid.major = element_line(
+      color = "grey85",
+      linewidth = 0.3),
+    panel.grid.minor = element_line(
+      color = "grey92",
+      linewidth = 0.2),
+    strip.background = element_rect(
+      fill = "white",
+      color = "black",
+      linewidth = 0.5),
+    legend.position = "right")
+```
+
+```{r plot for gwc}
+ggplot(meso_plot, aes(x = distance_cm, y = GWC, linetype = sample_type, group = sample_type)) +
+  stat_summary(fun = mean, geom = "line", linewidth = 1, color = "#89CFF0") +
+  stat_summary(fun = mean, geom = "point", size = 2, color = "#89CFF0") +
+  facet_wrap(~soil_type, nrow = 1, labeller = labeller(soil_type = c(
+    Ark = "Arkport Sandy Loam", Eel = "Eel Silty Loam", Hud = "Hudson Clay Loam"))) +
+  scale_x_continuous(name = "Distance (cm)", limits = c(-0.01, 45),
+    breaks = seq(0, 45, 10),
+    expand = c(0, 0))+
+  scale_y_continuous(name = "Gravimetric Water Content (g water/g dry soil)") +
+  scale_linetype_manual(values = c("surf" = "dashed", "sub" = "solid"),
+                         labels = c("surf" = "Surface", "sub" = "Subsurface")) +
+  labs(linetype = "Sample Type") +
+  guides(linetype = guide_legend(
+      keywidth = 2.5,
+      keyheight = 0.8)) +
+  theme(text = element_text(family = "Verdana"),
+        panel.background = element_rect(fill = "white"),
+        panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+        panel.grid.major = element_line(color = "grey85", linewidth = 0.3),
+        panel.grid.minor = element_line(color = "grey92", linewidth = 0.2),
+        strip.background = element_rect(fill = "white", color = "black", linewidth = 0.5),
+        legend.position = "right")
+```
+
+#---------linear mixed effects models and post-hoc------------------
+#linear mixed effects model
+```{r model_y}
+#linear mixed effects model
+lme_model <- lmer(
+  y ~ dist_c * (sample_type + soil_type + organism)
+    + sample_type * (soil_type + organism)
+    + (1 | meso) + (1 | meso_organism) + (1 | sample),
+  data = meso_stats)
+```
+
+#post-hoc analysis of model
+```{r}
+summary(lme_model)
+anova(lme_model) #significant predictors include sample_type, organism (at p=0.1, i.e., marginally significant), distance:sample_type, sample_type:organism at p=0.05
+
+#estimated marginal means
+##effect of sample type
+emmip(lme_model, ~ sample_type, CIs = TRUE) #plot
+emmeans(lme_model, ~ sample_type) #subsurface values are generally higher, CIs don't overlap, significant
+pairs(emmeans(lme_model, ~ sample_type))
+#effect of dist_c for each sample_type
+emmip(lme_model, organism ~ sample_type, CIs = TRUE)
+emtrends(lme_model, ~ sample_type, var = "dist_c")
+pairs(emtrends(lme_model, ~ sample_type, var = "dist_c"))
+
+##effect of sample type on organism
+emmeans(lme_model, ~ sample_type * organism)
+pairs(emmeans(lme_model, ~ sample_type * organism), by = "organism")   # sample_type differences within each organism
+                                                                      # significant difference between the layers for all three pathogens
+
+##effect of soil type on organism
+emmip(lme_model, ~ organism ~ soil_type, CIs = TRUE) #plot
+emmeans(lme_model, ~ soil_type * organism)
+pairs(emmeans(lme_model, ~ soil_type * organism), by = "soil_type")   # soil_type differences within each organism
+emmeans(lme_model, ~ organism * soil_type)
+pairs(emmeans(lme_model, ~ organism * soil_type), by = "soil_type") # differences between organisms in each soil type
+
+#effect of organsim on sample type
+pairs(emmeans(lme_model, ~ sample_type * organism), by = "sample_type") #differences are only seen in the subsurface samples, L. mono is significantly difference (significantly lower) from SJ and H7 in the subsurface
+
+#estimated marginal means: difference of differences -- looking at the difference from position 1 to 5
+#difference of differences for organisms in diff soil types
+pairs(emmeans(lme_model, ~ dist_c + soil_type | organism))
+pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism, at=list(dist_c=c(2.54, 43.18)))), by = "organism") #none were significantly different
+
+#diff of diff for diff organisms in same soil type
+pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism, at=list(dist_c=c(dist_c=c(2.54, 43.18)))), by = "soil_type"))
+
+```
+
+#comparing pathogens and surrogates
+```{r surrogate_validation}
+#testing whether surrogates (H25, ST) behave similarly to their paired pathogens (H7, SJ)
+#across soil types and sample layers
+
+# add pair and role variables to the dataset
+meso_stats_pairs <- meso_stats %>%
+  filter(organism %in% c("H7", "H25", "SJ", "ST")) %>%
+  mutate(
+    pair = case_when(                              #pair: ecoli or salmonella
+      organism %in% c("H7", "H25") ~ "ecoli",     # E. coli pair
+      organism %in% c("SJ", "ST")  ~ "salmonella" # Salmonella pair
+    ),                                             
+    role = case_when(                              #role: pathogen or surrogate
+      organism %in% c("H7", "SJ")  ~ "pathogen",
+      organism %in% c("H25", "ST") ~ "surrogate"
+    )
+  )
+
+# refit model with pair dataset
+lme_surrogate_model <- lmer(
+  y ~ dist_c * (sample_type + soil_type + role + pair)
+    + sample_type * (soil_type + role + pair)
+    + (1 | meso) + (1 | meso_organism) + (1 | sample),
+  data = meso_stats_pairs)
+
+# check model
+summary(lme_surrogate_model)
+anova(lme_surrogate_model) # role is a significant predictor
+
+#does the pathogen/surrogate gap differ between the two pairs?
+# i.e., is H25 a better surrogate for H7 than ST is for SJ?
+emmip(lme_surrogate_model, ~ role, CIs = TRUE)
+pairs(emmeans(lme_surrogate_model, ~ role | pair))
+```
+
+#gwc dataset
+```{r}
+gwc_vwc <- gwc_vwc %>%
+  mutate(distance_cm = ifelse(sample_position == "0", 0,
+                              2.54 + (as.numeric(sample_position) - 1) * 10.16)) %>%
+  mutate(
+    dist_c = distance_cm - mean(distance_cm, na.rm = TRUE)) %>% #mean-centered distance
+# meso_stats builds the meso / meso_organism / sample grouping key columns used by concatenating existing columns.
+mutate(
+    meso = paste(soil_type, trial_number, sep = "_"),          # e.g. Ark_1, Eel_2
+    sample = paste(meso, sample_type, sample_position, sep = "_")) # e.g. Ark_1_sub_3
+```
+
+
+#linear mixed effects model for gwc
+```{r model_gwc}
+#linear mixed effects model
+gwc_model <- lmer(
+  gwc ~ dist_c * (sample_type + soil_type)
+    + sample_type * soil_type
+    + (1 | meso),
+  data = gwc_vwc)
+```
+
+#post-hoc for gwc model
+```{r}
+summary(gwc_model)
+anova(gwc_model)
+
+# slope of GWC vs distance by sample type
+emtrends(gwc_model, ~ sample_type, var = "dist_c")
+pairs(emtrends(gwc_model, ~ sample_type, var = "dist_c"))
+
+# slope of GWC vs distance by soil type
+emtrends(gwc_model, ~ soil_type, var = "dist_c")
+pairs(emtrends(gwc_model, ~ soil_type, var = "dist_c"))
+
+# both together
+emtrends(gwc_model, ~ sample_type | soil_type, var = "dist_c")
+```
+
