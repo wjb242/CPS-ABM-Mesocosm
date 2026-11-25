@@ -5,7 +5,7 @@ Abstract
   Field flooding and the subsequent dispersion of foodborne pathogens through soil is a major concern for preharvest produce safety. This study used mesocosms to evaluate the dispersal of produce-relevant pathogens (E. coli O157:H7, S. Javiana, and L. monocytogenes) and two attenuated surrogate strains (S. Typhimurium and E. coli O88:H25) across three produce-growing-relevant soil types (silt loam, clay loam, and sandy loam). Floodwater was inoculated at ~10⁶ CFU/mL and bacterial concentrations were measured at five distances (up to 44.5 cm) and two depths (surface 0–5 cm; subsurface 5–15 cm) post-flooding. Through this mesocosm flooding study, we found that (i) pathogen concentrations decreased dramatically over the length of the mesocosm, (ii) L. monocytogenes dispersed less than E. coli O157:H7 and S. Javiana, (iii) surrogate strains dispersed similarly to their pathogenic counterparts, and (iv) soil type was not a major predictor of pathogen dispersal. 
 
 # Files
-meso_final.csv
+##meso_final.csv
 
 The primary cleaned dataset used for all bacterial concentration analyses. Contains 330 rows and 10 columns:
 
@@ -32,7 +32,7 @@ VWC: Volumetric water content of the soil sample (cm³ water / cm³ soil)
 
 
 
-gwc_vwc_08112026.xlsx
+##gwc_vwc_08112026.xlsx
 
 Soil moisture dataset used for the water content analysis. Contains one sheet (gwc_vwc) with 60 rows spanning all soil type and trial combinations, with the following columns:
 
@@ -51,7 +51,7 @@ vwc:	Volumetric water content (cm³ water / cm³ soil)
 
 
 
-meso_model_analysis_09082026.Rmd
+##meso_model_analysis_09082026.Rmd
 
 R Markdown file containing all data cleaning, statistical analysis, and figure generation for the manuscript. Requires meso_final.csv and gwc_vwc_08112026.xlsx to be in the working directory. Key sections include:
 
