@@ -1,8 +1,11 @@
 ---
 title: "09082026 Mesocosm Data Analysis"
-output: pdf_document
-name: Wendy Bollum
+output:
+  pdf_document: default
+  html_document:
+    df_print: paged
 date: "2026-09-08"
+name: Wendy Bollum
 ---
 
 ```{r setup, include=FALSE}
@@ -308,7 +311,6 @@ meso_stats %>%
 #----------plots--------------
 ```{r meso_plot_pathogen}
 #dataset for plotting
-meso_plot <- meso_final %>% select (-date)##remove date column, not necessary for plotting
 ##replicate rows with flood as the sample_type and rename one of the replicates as surf and the other as sub
 ##these will act as the initial values for the concentration of each organism
 meso_plot <- meso_final %>%
@@ -711,7 +713,7 @@ ggplot(
       linewidth = 0.5))
 ```
 
-```{r surf vs sub % for path}
+```{r surf vs sub percent for path}
 #compare surface and subsurface % of intial conc for pathogens
 ggplot(
   meso_plot_pathogen,
@@ -825,7 +827,10 @@ lme_model <- lmer(
 #post-hoc analysis of model
 ```{r}
 summary(lme_model)
-anova(lme_model) #significant predictors include sample_type, organism (at p=0.1, i.e., marginally significant), distance:sample_type, sample_type:organism at p=0.05
+anova(lme_model)
+#significant predictors: dist_c (p<0.001), sample_type (p<0.001), dist_c:sample_type (p<0.001).
+#Marginal: organism (p=0.061) and sample_type:organism (p=0.050) -- the latter sits right on
+#the 0.05 boundary, so treat it as suggestive rather than significant.
 
 #estimated marginal means
 ##effect of sample type
@@ -843,7 +848,7 @@ pairs(emmeans(lme_model, ~ sample_type * organism), by = "organism")   # sample_
                                                                       # significant difference between the layers for all three pathogens
 
 ##effect of soil type on organism
-emmip(lme_model, ~ organism ~ soil_type, CIs = TRUE) #plot
+emmip(lme_model, organism ~ soil_type, CIs = TRUE) #plot
 emmeans(lme_model, ~ soil_type * organism)
 pairs(emmeans(lme_model, ~ soil_type * organism), by = "soil_type")   # soil_type differences within each organism
 emmeans(lme_model, ~ organism * soil_type)
@@ -853,12 +858,24 @@ pairs(emmeans(lme_model, ~ organism * soil_type), by = "soil_type") # difference
 pairs(emmeans(lme_model, ~ sample_type * organism), by = "sample_type") #differences are only seen in the subsurface samples, L. mono is significantly difference (significantly lower) from SJ and H7 in the subsurface
 
 #estimated marginal means: difference of differences -- looking at the difference from position 1 to 5
+#dist_c is MEAN-CENTERED, so the `at` values must be centered too. Deriving them from the
+#data keeps them correct if the distance formula or the set of positions ever changes.
+#(position 1 and position 5 on the centered scale)
+dist_c_pos1 <- min(meso_stats$dist_c, na.rm = TRUE)
+dist_c_pos5 <- max(meso_stats$dist_c, na.rm = TRUE)
+c(pos1 = dist_c_pos1, pos5 = dist_c_pos5)   # check: these should bracket 0
+
 #difference of differences for organisms in diff soil types
 pairs(emmeans(lme_model, ~ dist_c + soil_type | organism))
-pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism, at=list(dist_c=c(2.54, 43.18)))), by = "organism") #none were significantly different
+pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism,
+                    at = list(dist_c = c(dist_c_pos1, dist_c_pos5)))), by = "organism")
+#none were significantly different.
+#NB: the model has no dist_c:soil_type:organism term, so these estimates are identical
+#for every organism -- the "| organism" grouping does not actually split the contrast.
 
 #diff of diff for diff organisms in same soil type
-pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism, at=list(dist_c=c(dist_c=c(2.54, 43.18)))), by = "soil_type"))
+pairs(pairs(emmeans(lme_model, ~ dist_c | soil_type + organism,
+                    at = list(dist_c = c(dist_c_pos1, dist_c_pos5))), by = "soil_type"))
 
 ```
 
@@ -902,7 +919,10 @@ pairs(emmeans(lme_surrogate_model, ~ role | pair))
 ```{r}
 gwc_vwc <- gwc_vwc %>%
   mutate(distance_cm = ifelse(sample_position == "0", 0,
-                              2.54 + (as.numeric(sample_position) - 1) * 10.16)) %>%
+                              3.81 + (as.numeric(sample_position) - 1) * 10.16)) %>%
+  #3.81 = center of the first sampling position; must match the formula used in
+  #meso_data_cleaning_08112026.Rmd or the GWC model is on a different distance scale
+  #than the concentration model
   mutate(
     dist_c = distance_cm - mean(distance_cm, na.rm = TRUE)) %>% #mean-centered distance
 # meso_stats builds the meso / meso_organism / sample grouping key columns used by concatenating existing columns.
